@@ -256,6 +256,11 @@ class MockOfflineQueue {
     return this.queuedMessages.filter(m => m.peerId === peerOwnId).length;
   }
 
+  async flushAll(): Promise<number> {
+    this.flushCallCount++;
+    return this.queuedMessages.length;
+  }
+
   acknowledge(messageId: string): void {
     this.acknowledgeCallCount++;
     this.acknowledgedIds.add(messageId);

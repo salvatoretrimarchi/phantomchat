@@ -69,6 +69,10 @@ TESTS=(
   e2e-forward-picker-stalled-dialog.ts
   e2e-relay-status.ts
   e2e-relay-publish.ts
+  # A message written while the relays are unreachable must go out when they
+  # come back, whichever chat is open (none, after a reload), and never under
+  # another identity than the one that wrote it. Runs its own local relay.
+  e2e-offline-queue-drain.ts
   e2e-persistence-status.ts
   e2e-delete-persist.ts
   e2e-deletion-and-extras.ts

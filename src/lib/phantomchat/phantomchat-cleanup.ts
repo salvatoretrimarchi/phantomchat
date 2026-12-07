@@ -28,7 +28,10 @@ const PHANTOMCHAT_DB_NAMES = [
   'PhantomChat.chat',
   'phantomchat-push',
   'phantomchat-local-media',
-  'phantomchat-account-catalog'
+  'phantomchat-account-catalog',
+  // Outgoing messages not yet sent, in plaintext. Kept past a logout, they
+  // would be sent at the next boot by whichever identity logs in next.
+  'phantomchat-offline-queue'
 ];
 
 // All PhantomChat localStorage keys
