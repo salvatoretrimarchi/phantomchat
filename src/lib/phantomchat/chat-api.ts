@@ -193,6 +193,11 @@ export class ChatAPI {
 
   // Connection state
   private state: ChatState = 'disconnected';
+  /**
+   * The contact the app last addressed, not the chat on screen: sending (text,
+   * a file, a failed upload's retry, a bug report), editing and adding a
+   * contact switch it. Null after a reload until one of them runs.
+   */
   private activePeer: string | null = null;
 
   // Reconnect-recovery throttling state (see RECONNECT_RECOVERY_MIN_INTERVAL_MS).
@@ -468,6 +473,15 @@ export class ChatAPI {
     }
 
     this.relayPool.subscribeMessages();
+
+    // Send what an earlier session left in the offline queue now, not at the
+    // pool's next state notification. The bridge initializes the shared pool
+    // before this ChatAPI exists, so the relays can already be up; the next
+    // notification then waits for a relay to change state or for the next
+    // latency probe (NostrRelay.startLatencyRefresh, every 20 s). If the relays
+    // are not up yet this does nothing, and the notification that reports
+    // them up drains the queue.
+    this.drainOfflineQueue();
 
     // WU-3: wait for the subscription to actually go live (relay EOSE) before
     // the kind-1059 backfill below, so a cold client doesn't backfill into a
@@ -1202,7 +1216,7 @@ export class ChatAPI {
       // deliveryState='sending' and will transition when the queue flushes.
       // A direct attempt that went unacknowledged hands its rumor over, so a
       // copy that did land silently dedups against the relay one.
-      await this.queueMessage(messageId, wirePayload, directRumor);
+      await this.queueMessage(peerOwnId, messageId, wirePayload, directRumor);
     }
 
     return messageId;
@@ -1555,22 +1569,27 @@ export class ChatAPI {
     return {rumorId, rumor, relayHandedOff, acked};
   }
 
+  /**
+   * @param peerOwnId - The recipient, as the send captured it when it started.
+   *   Not `activePeer` re-read here: a send to another contact that starts
+   *   before this one reaches the queue switches it, and this message was then
+   *   queued for that other contact.
+   */
   private async queueMessage(
+    peerOwnId: string | null,
     messageId: string,
     payload: string,
     prebuilt?: {rumor: NonNullable<PublishResult['rumor']>; rumorId: string}
   ): Promise<void> {
-    const peerOwnId = this.activePeer;
-
     if(!peerOwnId) {
-      this.log.warn('[ChatAPI] no active peer, cannot queue message');
-      this.updateMessageStatus(messageId, 'failed');
+      this.log.warn('[ChatAPI] no recipient, cannot queue message');
+      this.updateMessageStatus(messageId, 'failed', peerOwnId);
       return;
     }
 
     if(!this.offlineQueue) {
       this.log.warn('[ChatAPI] no offline queue available');
-      this.updateMessageStatus(messageId, 'failed');
+      this.updateMessageStatus(messageId, 'failed', peerOwnId);
       return;
     }
 
@@ -1579,11 +1598,11 @@ export class ChatAPI {
       // can migrate the row + tracker to the canonical rumor id (see
       // handleQueueFlushed). Without it an offline text send stays single-check.
       await this.offlineQueue.queue(peerOwnId, payload, messageId, prebuilt);
-      this.updateMessageStatus(messageId, 'sent');
+      this.updateMessageStatus(messageId, 'sent', peerOwnId);
       this.log('[ChatAPI] message queued:', messageId);
     } catch(err) {
       this.log.error('[ChatAPI] queue failed:', err);
-      this.updateMessageStatus(messageId, 'failed');
+      this.updateMessageStatus(messageId, 'failed', peerOwnId);
     }
   }
 
@@ -1639,7 +1658,7 @@ export class ChatAPI {
    * store and re-save it with only `deliveryState` changed, preserving the
    * triple.
    */
-  private updateMessageStatus(messageId: string, status: ChatMessageStatus): void {
+  private updateMessageStatus(messageId: string, status: ChatMessageStatus, peerOwnId: string | null): void {
     const msg = this.history.find(m => m.id === messageId);
     if(msg) {
       msg.status = status;
@@ -1653,7 +1672,6 @@ export class ChatAPI {
     // legacy rows written before the migration (e.g. offline queue with no
     // rumorId captured, or pre-existing installs upgrading).
     const store = getMessageStore();
-    const peerOwnId = this.activePeer;
     if(peerOwnId) {
       const conversationId = store.getConversationId(this.ownId, peerOwnId);
       store.getMessages(conversationId, 1).then(msgs => {
@@ -1850,6 +1868,14 @@ export class ChatAPI {
 
   // ==================== Private Methods ====================
 
+  /** Send whatever the offline queue holds, for every recipient. */
+  private drainOfflineQueue(): void {
+    if(!this.offlineQueue) return;
+    this.offlineQueue.flushAll().catch((err: any) => {
+      this.log.error('[ChatAPI] offline queue drain failed:', err);
+    });
+  }
+
   /**
    * Handle pool state changes (connected relay count changes)
    */
@@ -1870,16 +1896,15 @@ export class ChatAPI {
         }
       }
 
-      // Drain the offline queue whenever relays are up. The queue's only
-      // drain path is flush() — gating it behind the throttle below would
-      // strand an outbound message queued mid-storm with no other retry.
-      // Cheap when idle: doFlush early-returns on an empty queue and the
-      // flushInFlight coalescer prevents overlapping re-wraps.
-      if(this.offlineQueue && this.activePeer) {
-        this.offlineQueue.flush(this.activePeer).catch((err: any) => {
-          this.log.error('[ChatAPI] auto-flush failed:', err);
-        });
-      }
+      // Drain the offline queue whenever relays are up, for every recipient:
+      // a message queued for one contact must not wait until that contact is
+      // the active peer again (see activePeer), and after a reload there is
+      // none until the app addresses a contact. Past the one drain at boot
+      // (initGlobalSubscription) this is the queue's only drain path, so gating
+      // it behind the throttle below would strand a message queued mid-storm
+      // with no other retry. Cheap when idle: an empty queue returns at once
+      // and overlapping drains share one run.
+      this.drainOfflineQueue();
 
       // Drain the voice-upload queue on reconnect — persisted encrypted blobs
       // from failed file uploads (e.g. offline in a tunnel) get re-uploaded

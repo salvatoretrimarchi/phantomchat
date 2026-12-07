@@ -28,7 +28,12 @@ const PHANTOMCHAT_DB_NAMES = [
   'PhantomChat.chat',
   'phantomchat-push',
   'phantomchat-local-media',
-  'phantomchat-account-catalog'
+  'phantomchat-account-catalog',
+  // Outgoing messages not yet sent, in plaintext. A logout must not leave them
+  // on disk for whoever uses this browser next (a drain also refuses to send
+  // them under another identity, see OfflineQueue.doFlush). The queue is
+  // closed first (closeOfflineQueues below) so nothing writes them back.
+  'phantomchat-offline-queue'
 ];
 
 // All PhantomChat localStorage keys
@@ -135,6 +140,14 @@ async function clearPhantomChatData(opts: {keepSeed: boolean}): Promise<string[]
       chatAPI.disconnect();
     }
   } catch(e) { logSwallow('Cleanup.chatAPIDisconnect', e); }
+
+  // Close the offline queue before its database is deleted below: a drain
+  // caught mid-send would otherwise save its row (an unsent message, in
+  // plaintext) again after the delete.
+  try {
+    const {closeOfflineQueues} = await import('./offline-queue');
+    closeOfflineQueues();
+  } catch(e) { logSwallow('Cleanup.closeOfflineQueues', e); }
 
   // Drop every cached conversation key (NIP-44 ECDH secret). The cache is
   // keyed on sha256(senderPriv), so the raw hex was already never retained,

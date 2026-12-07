@@ -10,6 +10,7 @@
  *   - clearPhantomChatData({keepSeed: false}) wipes everything
  *   - per-key localStorage.removeItem throw is swallowed (loop continues)
  *   - store destroy() rejection is swallowed
+ *   - the offline queue is closed before its database is deleted
  */
 
 import '../setup';
@@ -40,6 +41,10 @@ vi.mock('@lib/phantomchat/virtual-peers-db', () => ({
 vi.mock('@lib/phantomchat/group-store', () => ({
   getGroupStore: vi.fn(() => makeDestroyable())
 }));
+
+// The offline queue, as far as the cleanup uses it: it closes the live queues.
+const closeOfflineQueues = vi.hoisted(() => vi.fn());
+vi.mock('@lib/phantomchat/offline-queue', () => ({closeOfflineQueues}));
 
 // ─── IDB + LS shims ───────────────────────────────────────────────────
 
@@ -236,6 +241,25 @@ describe('phantomchat-cleanup — error paths', () => {
 
     expect(deleted).toContain('PhantomChat.chat');
     expect(removeItemMock).toHaveBeenCalledWith('phantomchat_identity');
+  });
+
+  it('closes the offline queue before deleting its database, in both wipes', async() => {
+    // Closed after the delete, a drain caught mid-send could still save its
+    // row (an unsent message, in plaintext) into a database it re-creates.
+    const order: string[] = [];
+    closeOfflineQueues.mockImplementation(() => { order.push('close'); });
+    deleteMock.mockImplementation((name: string) => {
+      if(name === 'phantomchat-offline-queue') order.push('delete');
+      const req = makeReq();
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    });
+
+    const {clearAllPhantomChatData, clearAllExceptSeed} = await import('@lib/phantomchat/phantomchat-cleanup');
+    await clearAllPhantomChatData();
+    await clearAllExceptSeed();
+
+    expect(order).toEqual(['close', 'delete', 'close', 'delete']);
   });
 
   it('localStorage.removeItem throwing per-key is swallowed — loop continues', async() => {

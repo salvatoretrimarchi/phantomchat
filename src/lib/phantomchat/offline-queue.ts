@@ -66,6 +66,13 @@ export interface QueuedMessage {
   rumor?: UnsignedEvent;
   /** Canonical 64-hex rumor id, paired with `rumor`. */
   rumorId?: string;
+  /**
+   * Public key of the identity that queued the message. A drain sends it only
+   * while that same identity signs, so what one account left queued never goes
+   * out under another. Rows written before this field existed have none until
+   * a drain works out their owner (see resolveOwner()).
+   */
+  from?: string;
 }
 
 /** Emitted for each queued message that successfully flushes to a relay. */
@@ -174,6 +181,21 @@ async function deleteFromIndexedDB(messageId: string): Promise<void> {
 }
 
 /**
+ * Read one queued message from IndexedDB by ID. Resolves undefined when it is
+ * not stored (any more).
+ */
+async function getFromIndexedDB(messageId: string): Promise<QueuedMessage | undefined> {
+  const db = await getDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const store = tx.objectStore(STORE_NAME);
+    const request = store.get(messageId);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => resolve(request.result);
+  });
+}
+
+/**
  * Delete all queued messages for a specific peer (or all messages if no peer given).
  * Returns the number of deleted entries.
  */
@@ -221,6 +243,58 @@ async function loadFromIndexedDB(): Promise<QueuedMessage[]> {
   });
 }
 
+// ─── Cross-tab drain lock ───────────────────────────────────────────────────
+
+/**
+ * Every tab of this origin restores the same persisted queue at boot, so two
+ * tabs can hold the same row. Their drain passes take this lock in turn: what
+ * one sends it deletes before it lets go, and the next finds the row gone (see
+ * doFlush) instead of sending it again.
+ */
+const DRAIN_LOCK_NAME = 'phantomchat-offline-queue-drain';
+/** How long a pass waits for another tab's before it runs without the lock. */
+const DRAIN_LOCK_WAIT_MS = 20_000;
+
+async function withDrainLock<T>(run: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+  if(!locks?.request) return run();
+  const wait = new AbortController();
+  const timer = setTimeout(() => wait.abort(), DRAIN_LOCK_WAIT_MS);
+  let granted = false;
+  try {
+    return await locks.request(DRAIN_LOCK_NAME, {signal: wait.signal}, () => {
+      granted = true;
+      clearTimeout(timer);
+      return run();
+    });
+  } catch(err) {
+    // The pass itself failed: report it. Otherwise the lock never came (another
+    // tab's pass outlasted the wait, or the lock manager refused the request):
+    // run without it.
+    if(granted) throw err;
+    return run();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ─── Closing the queues before a data wipe ──────────────────────────────────
+
+/** The queues of this context that destroy() has not closed yet. */
+const openQueues = new Set<OfflineQueue>();
+
+/**
+ * Close every OfflineQueue of this context (see OfflineQueue.destroy()). A data
+ * wipe (logout, Reset Local Data, Delete Account) calls this before it deletes
+ * the database: a drain caught mid-send would otherwise save its row again once
+ * the send settles, after the delete, and bring the database back with that row
+ * in it. Each of those flows reloads the page afterwards, so a closed queue is
+ * never left running the app.
+ */
+export function closeOfflineQueues(): void {
+  for(const queue of [...openQueues]) queue.destroy();
+}
+
 // ─── OfflineQueue ────────────────────────────────────────────────────────────
 
 /**
@@ -236,13 +310,31 @@ export class OfflineQueue {
 
   /** Queue keyed by recipient pubkey */
   private _queue: Map<string, QueuedMessage[]> = new Map();
+  /** The drain running now. Overlapping requests share it (see drain()). */
   private flushInFlight: Promise<number> | null = null;
+  /** Set when a drain is requested while one runs: that run makes one more pass. */
+  private drainAgain = false;
+  /** Settles once the IndexedDB restore started by the constructor is over. */
+  private restored: Promise<void>;
+  /**
+   * Ids of the messages known to be stored in IndexedDB: restored at boot, or
+   * queued here and saved. Only such a row can also be held by another tab.
+   */
+  private persisted = new Set<string>();
 
   /** Track which relay messages have been acknowledged (already delivered) */
   private _acknowledged: Set<string> = new Set();
 
   /** Counter for generating message IDs */
   private messageIdCounter = 0;
+  /**
+   * Sets this queue's message IDs apart from those of another tab's queue. Both
+   * write to the same IndexedDB store, keyed by ID, and a drain reads "no row
+   * under this ID any more" as "another tab sent it" (see doFlush).
+   */
+  private idTag = Math.random().toString(36).slice(2, 8).padEnd(6, '0');
+  /** Set by destroy(): no more sends, no more rows saved to IndexedDB. */
+  private closed = false;
 
   /** True once IndexedDB restore has completed in constructor */
   private _initialized = false;
@@ -266,19 +358,22 @@ export class OfflineQueue {
   constructor(relayPool: NostrRelayPool) {
     this.relayPool = relayPool;
     this.log = logger('OfflineQueue');
+    openQueues.add(this);
 
     // Expose for debug inspection
     if(typeof window !== 'undefined') {
       (window as any).__phantomchatOfflineQueue = this;
     }
 
-    // Restore queued messages from IndexedDB (per D029)
-    loadFromIndexedDB()
+    // Restore queued messages from IndexedDB (per D029). Drains wait for this,
+    // so a drain at boot sees what the previous session left queued.
+    this.restored = loadFromIndexedDB()
     .then(messages => {
       for(const msg of messages) {
         const peerQueue = this._queue.get(msg.to) || [];
         peerQueue.push(msg);
         this._queue.set(msg.to, peerQueue);
+        this.persisted.add(msg.id);
       }
       this._initialized = true;
       if(messages.length > 0) {
@@ -293,6 +388,11 @@ export class OfflineQueue {
     });
 
     this.log('[OfflineQueue] initializing…');
+  }
+
+  /** Save (upsert) a queued message to IndexedDB, unless this queue is closed. */
+  private persist(message: QueuedMessage): Promise<void> {
+    return this.closed ? Promise.resolve() : saveToIndexedDB(message);
   }
 
   /**
@@ -320,6 +420,8 @@ export class OfflineQueue {
   ): Promise<string> {
     const messageId = this.generateMessageId();
     const timestamp = Date.now();
+    // The identity writing this message: only it may send it later.
+    const from = this.relayPool.getPublicKey();
 
     this.log('[OfflineQueue] queuing message for:', recipientPubkey.slice(0, 8) + '…', 'id:', messageId);
 
@@ -364,7 +466,8 @@ export class OfflineQueue {
       relayEventId,
       ...(publishResult ? publishResult : {}),
       ...(appMessageId ? {appMessageId} : {}),
-      ...(selfCopyPending ? {selfCopyPending: true} : {})
+      ...(selfCopyPending ? {selfCopyPending: true} : {}),
+      ...(from ? {from} : {})
     };
 
     const peerQueue = this._queue.get(recipientPubkey) || [];
@@ -372,7 +475,9 @@ export class OfflineQueue {
     this._queue.set(recipientPubkey, peerQueue);
 
     // Persist to IndexedDB (per D029) — fire and forget; failures are non-fatal
-    saveToIndexedDB(message).catch(err => {
+    this.persist(message).then(() => {
+      if(!this.closed) this.persisted.add(message.id);
+    }, err => {
       this.log.warn('[OfflineQueue] failed to persist to IndexedDB:', err);
     });
 
@@ -389,17 +494,67 @@ export class OfflineQueue {
    * @param recipientPubkey - Recipient's public key
    * @returns Number of messages flushed
    */
-  async flush(recipientPubkey: string): Promise<number> {
-    // Coalesce overlapping flushes: reconnect flap storms can trigger many
-    // near-simultaneous flush calls, each re-wrapping and re-publishing the
-    // same rumors (pure-JS crypto on the main thread). One flush at a time;
-    // concurrent callers share the in-flight run.
-    if(this.flushInFlight) return this.flushInFlight;
-    const run = this.doFlush(recipientPubkey).finally(() => {
-      if(this.flushInFlight === run) this.flushInFlight = null;
-    });
-    this.flushInFlight = run;
-    return run;
+  flush(recipientPubkey: string): Promise<number> {
+    return this.drain([recipientPubkey]);
+  }
+
+  /**
+   * Flush the queued messages of every recipient. The queue holds messages for
+   * any contact, so when the relays come back they all go out, not only those
+   * for ChatAPI's active peer (the contact the app last addressed, see
+   * ChatAPI.activePeer), and also when there is none yet (after a reload).
+   *
+   * @returns Number of messages flushed
+   */
+  flushAll(): Promise<number> {
+    return this.drain(null);
+  }
+
+  /**
+   * One drain at a time. Reconnect flap storms can trigger many
+   * near-simultaneous requests, each re-wrapping and re-publishing the same
+   * rumors (pure-JS crypto on the main thread), so a request made while a
+   * drain runs shares that run. It may concern a recipient the run already
+   * passed, or one it never covers, so the run then makes one more pass over
+   * everything still queued before it settles.
+   *
+   * @param recipients - Recipients to flush; null for all of them
+   */
+  private drain(recipients: string[] | null): Promise<number> {
+    if(this.flushInFlight) {
+      this.drainAgain = true;
+      return this.flushInFlight;
+    }
+    this.flushInFlight = this.runDrain(recipients);
+    return this.flushInFlight;
+  }
+
+  private async runDrain(recipients: string[] | null): Promise<number> {
+    try {
+      await this.restored;
+      let flushed = 0;
+      let targets = recipients;
+      let again: boolean;
+      do {
+        // One pass at a time across the tabs of this origin (see withDrainLock).
+        const only = targets;
+        flushed += await withDrainLock(async() => {
+          let sent = 0;
+          for(const recipient of only ?? [...this._queue.keys()]) {
+            sent += await this.doFlush(recipient);
+          }
+          return sent;
+        });
+        again = this.drainAgain;
+        this.drainAgain = false;
+        targets = null;
+      } while(again);
+      return flushed;
+    } finally {
+      // Same tick as the last drainAgain check: a request made after it starts
+      // a new run instead of joining one that is about to settle.
+      this.flushInFlight = null;
+    }
   }
 
   /**
@@ -419,6 +574,14 @@ export class OfflineQueue {
       return 0;
     }
 
+    // The identity whose key signs what goes out now. Without one nothing can
+    // be sent, and no message can be matched to its owner: leave them all.
+    const signer = this.relayPool.getPublicKey();
+    if(!signer) {
+      this.log.debug('[OfflineQueue] flush skipped: no identity loaded');
+      return 0;
+    }
+
     const peerQueue = this._queue.get(recipientPubkey);
     if(!peerQueue || peerQueue.length === 0) {
       this.log.debug('[OfflineQueue] flush: no messages queued for peer');
@@ -428,8 +591,46 @@ export class OfflineQueue {
     this.log('[OfflineQueue] flushing', peerQueue.length, 'messages for:', recipientPubkey.slice(0, 8) + '…');
 
     let flushed = 0;
+    const removed = new Set<string>();
 
     for(const msg of peerQueue) {
+      // Closed while a send was in flight (see destroy()): stop here.
+      if(this.closed) return flushed;
+
+      // Another tab may hold this same row (see withDrainLock). No longer
+      // stored means that tab sent it, or a logout wiped the queue: don't send
+      // it again. A rumor that tab stored is reused, so a resend dedups at the
+      // receiver. Checked first: what follows may write the row back.
+      if(this.persisted.has(msg.id)) {
+        const stored = await getFromIndexedDB(msg.id).catch((): null => null);
+        if(stored === undefined) {
+          this.log('[OfflineQueue] already sent or removed elsewhere:', msg.id);
+          removed.add(msg.id);
+          this.persisted.delete(msg.id);
+          continue;
+        }
+        if(stored?.rumor && !msg.rumor) {
+          msg.rumor = stored.rumor;
+          msg.rumorId = stored.rumorId;
+        }
+      }
+
+      // Only the identity that queued a message may send it.
+      const owner = msg.from || await this.resolveOwner(msg, signer);
+      if(owner === null) continue; // can't tell yet: a later drain asks again
+      if(owner !== signer) {
+        // Logout wipes this queue, so this is a row an older build left behind:
+        // another account's, or one resolveOwner() could place with nobody.
+        // It is not ours to send: drop it.
+        this.log.warn('[OfflineQueue] dropping a queued message that is not this identity\'s:', msg.id);
+        removed.add(msg.id);
+        this.persisted.delete(msg.id);
+        deleteFromIndexedDB(msg.id).catch(err => {
+          this.log.warn('[OfflineQueue] failed to delete from IndexedDB:', err);
+        });
+        continue;
+      }
+
       // Check if message has exceeded max retries
       const retryCount = msg.retryCount || 0;
       if(retryCount >= MAX_RETRY_ATTEMPTS) {
@@ -464,7 +665,7 @@ export class OfflineQueue {
           if(rumor) {
             msg.rumor = rumor;
             msg.rumorId = rumorId;
-            saveToIndexedDB(msg).catch((e) =>
+            this.persist(msg).catch((e) =>
               console.debug('[OfflineQueue] IndexedDB rumor persist failed:', e?.message)
             );
           }
@@ -473,8 +674,11 @@ export class OfflineQueue {
         if(successes.length > 0) {
           // Mark as acknowledged so we don't deliver it again
           this.acknowledge(msg.id);
-          // Remove from IndexedDB (per D029)
-          deleteFromIndexedDB(msg.id).catch(err => {
+          // Remove from IndexedDB (per D029). Awaited after the handler below,
+          // so the row is gone before this pass lets another tab's run.
+          const deleted = deleteFromIndexedDB(msg.id).then(() => {
+            this.persisted.delete(msg.id);
+          }, err => {
             this.log.warn('[OfflineQueue] failed to delete from IndexedDB:', err);
           });
           if(this._onFlushed) {
@@ -485,13 +689,15 @@ export class OfflineQueue {
             }
           }
           flushed++;
+          await deleted;
         } else {
           // All relays failed -- increment retry count with exponential backoff
           msg.retryCount = retryCount + 1;
           const delay = Math.min(BACKOFF_BASE_MS * Math.pow(BACKOFF_MULTIPLIER, msg.retryCount), BACKOFF_MAX_MS);
           this.log.debug('[OfflineQueue] publish failed, retry', msg.retryCount, 'next in', delay, 'ms');
-          // Persist updated retry count
-          saveToIndexedDB(msg).catch((e) => console.debug('[OfflineQueue] IndexedDB persist failed:', e?.message));
+          // Persist updated retry count (and a rumor minted above) before
+          // another tab's pass can read the row.
+          await this.persist(msg).catch((e) => console.debug('[OfflineQueue] IndexedDB persist failed:', e?.message));
           break;
         }
       } catch(err) {
@@ -499,16 +705,17 @@ export class OfflineQueue {
         msg.retryCount = retryCount + 1;
         this.log.error('[OfflineQueue] failed to publish queued message:', err);
         // Persist updated retry count
-        saveToIndexedDB(msg).catch((e) => console.debug('[OfflineQueue] IndexedDB persist failed:', e?.message));
+        await this.persist(msg).catch((e) => console.debug('[OfflineQueue] IndexedDB persist failed:', e?.message));
         break;
       }
     }
 
     this.log('[OfflineQueue] flushed', flushed, 'messages');
 
-    // Remove flushed messages from queue
-    if(flushed > 0) {
-      const remaining = peerQueue.filter(msg => !this._acknowledged.has(msg.id));
+    // Remove flushed, dropped and already-sent messages from queue (a queue
+    // closed meanwhile is already empty: leave it so)
+    if(!this.closed && (flushed > 0 || removed.size > 0)) {
+      const remaining = peerQueue.filter(msg => !this._acknowledged.has(msg.id) && !removed.has(msg.id));
       if(remaining.length === 0) {
         this._queue.delete(recipientPubkey);
       } else {
@@ -517,6 +724,36 @@ export class OfflineQueue {
     }
 
     return flushed;
+  }
+
+  /**
+   * Who queued a message written before QueuedMessage.from existed. A rumor
+   * names its author. Without one, the row's outgoing message (appMessageId)
+   * has to be in the local history, which names its sender: logout wiped that
+   * history but, in those builds, not this queue, so a row left by an account
+   * that logged out has no message there. Neither has one whose message was
+   * deleted or lost to a local-data reset, nor a row that never had an
+   * appMessageId or a history entry: all of these resolve to '', nobody's, and
+   * the drain drops them. Resolves null when the history can't be read right
+   * now.
+   */
+  private async resolveOwner(msg: QueuedMessage, signer: string): Promise<string | null> {
+    let owner = msg.rumor?.pubkey || '';
+    if(!owner && msg.appMessageId) {
+      try {
+        const {getMessageStore} = await import('./message-store');
+        const row = await getMessageStore().getByAppMessageId(msg.appMessageId);
+        owner = row?.senderPubkey || '';
+      } catch(err) {
+        this.log.warn('[OfflineQueue] could not read history to place queued message:', msg.id, err);
+        return null;
+      }
+    }
+    if(owner === signer) {
+      msg.from = owner;
+      this.persist(msg).catch((e) => console.debug('[OfflineQueue] IndexedDB persist failed:', e?.message));
+    }
+    return owner;
   }
 
   /**
@@ -564,12 +801,14 @@ export class OfflineQueue {
   async clearQueue(recipientPubkey?: string): Promise<void> {
     if(recipientPubkey) {
       const count = this.getQueueSize(recipientPubkey);
+      for(const msg of this._queue.get(recipientPubkey) || []) this.persisted.delete(msg.id);
       this._queue.delete(recipientPubkey);
       await deleteFromIndexedDBByPeer(recipientPubkey);
       this.log('[OfflineQueue] cleared', count, 'message(s) for peer:', recipientPubkey.slice(0, 8) + '…');
     } else {
       const total = this.getQueueSize();
       this._queue.clear();
+      this.persisted.clear();
       await deleteFromIndexedDBByPeer();
       this.log('[OfflineQueue] cleared all', total, 'queued message(s)');
     }
@@ -577,7 +816,8 @@ export class OfflineQueue {
 
   /**
    * Retry a specific message that has exceeded max retries.
-   * Resets the retry count and attempts to publish immediately.
+   * Resets the retry count and drains its recipient right away, through the
+   * same checks as any drain (only the identity that queued it may send it).
    *
    * @param messageId - The message ID to retry
    * @returns true if the message was found and retried
@@ -588,33 +828,12 @@ export class OfflineQueue {
       if(msg) {
         msg.retryCount = 0;
         // Persist reset
-        saveToIndexedDB(msg).catch((e) => console.debug('[OfflineQueue] IndexedDB persist failed:', e?.message));
+        this.persist(msg).catch((e) => console.debug('[OfflineQueue] IndexedDB persist failed:', e?.message));
 
-        if(this.relayPool.isConnected()) {
-          try {
-            if(msg.rumor) {
-              const result = await this.rewrapQueued(msg, msg.rumor);
-              if(result.successes.length > 0) {
-                this.acknowledge(msg.id);
-                deleteFromIndexedDB(msg.id).catch((e) => console.debug('[OfflineQueue] IndexedDB delete failed:', e?.message));
-                return true;
-              }
-            } else {
-              const result = await this.relayPool.publish(msg.to, msg.payload);
-              if(result.successes.length > 0) {
-                if(result.rumor) {
-                  msg.rumor = result.rumor;
-                  msg.rumorId = result.rumorId;
-                  saveToIndexedDB(msg).catch((e) => console.debug('[OfflineQueue] IndexedDB persist failed:', e?.message));
-                }
-                this.acknowledge(msg.id);
-                deleteFromIndexedDB(msg.id).catch((e) => console.debug('[OfflineQueue] IndexedDB delete failed:', e?.message));
-                return true;
-              }
-            }
-          } catch{
-            // Will be retried on next flush
-          }
+        try {
+          await this.flush(msg.to);
+        } catch{
+          // Will be retried on next flush
         }
         return true;
       }
@@ -636,15 +855,22 @@ export class OfflineQueue {
    * Generate a unique message ID
    */
   private generateMessageId(): string {
-    return `oq-${Date.now()}-${this.messageIdCounter++}`;
+    return `oq-${Date.now()}-${this.idTag}-${this.messageIdCounter++}`;
   }
 
   /**
-   * Clean up — clear internal state
+   * Close this queue and clear its internal state. From here on it starts no
+   * send and saves no row to IndexedDB: a drain caught mid-send stops after
+   * that send, and if the send failed it does not save the row again (if it
+   * went out, its row is still deleted). What is persisted stays for the next
+   * instance to restore, unless a wipe deletes it.
    */
   destroy(): void {
+    this.closed = true;
+    openQueues.delete(this);
     this._queue.clear();
     this._acknowledged.clear();
+    this.persisted.clear();
   }
 }
 
